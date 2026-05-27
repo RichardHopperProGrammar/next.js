@@ -8,8 +8,9 @@ use next_core::{
     },
     get_edge_resolve_options_context, get_next_package,
     next_app::{
-        AppEntry, AppPage, get_app_client_references_chunks, get_app_client_shared_chunk_group,
-        get_app_page_entry, get_app_route_entry, metadata::route::get_app_metadata_route_entry,
+        AppEntry, AppPage, get_app_client_components_chunk_group, get_app_client_references_chunks,
+        get_app_client_shared_chunk_group, get_app_page_entry, get_app_route_entry,
+        get_client_references_chunks_for_hmr, metadata::route::get_app_metadata_route_entry,
     },
     next_client::{
         ClientContextType, get_client_module_options_context, get_client_resolve_options_context,
@@ -38,8 +39,8 @@ use next_core::{
 use tracing::{Instrument, field::Empty};
 use turbo_rcstr::{RcStr, rcstr};
 use turbo_tasks::{
-    Completion, NonLocalValue, ResolvedVc, TryJoinIterExt, ValueToString, Vc, fxindexset,
-    trace::TraceRawVcs,
+    Completion, FxIndexSet, NonLocalValue, ResolvedVc, TryJoinIterExt, ValueToString, Vc,
+    fxindexset, trace::TraceRawVcs,
 };
 use turbo_tasks_fs::{File, FileContent, FileSystemPath};
 use turbopack::{
@@ -1337,7 +1338,7 @@ impl AppEndpoint {
         let client_references_chunks_ref = client_references_chunks.await?;
 
         // We only need the client runtime entries for pages not for Route Handlers
-        let client_shared_chunks = if is_app_page {
+        let mut client_shared_chunks = if is_app_page {
             let client_shared_chunk_group = get_app_client_shared_chunk_group(
                 client_shared_chunks_ident,
                 this.app_project.client_runtime_entries(),
@@ -1371,6 +1372,43 @@ impl AppEndpoint {
         {
             // TODO(alexkirsz) In which manifest does this go?
             server_assets.extend(assets.all_assets().await?.iter().copied());
+        }
+
+        // In development, register a page-specific HMR chunk list that owns all client
+        // reference chunks for this page. These chunks are computed via separate
+        // chunk_group(IsolatedMerged) calls and aren't reachable from the shared client
+        // chunk group's module graph, so they need their own HMR subscription.
+        //
+        // The chunk list register chunk is included in client_shared_chunks so it ends up
+        // in the page's HTML script tags (via BuildManifest.rootMainFiles).
+        if is_app_page && !is_production {
+            let client_components_chunks_ident =
+                AssetIdent::from_path(project.project_path().owned().await?)
+                    .with_modifier(rcstr!("client-components"))
+                    .with_modifier(app_entry.original_name.clone())
+                    .into_vc();
+            let client_reference_chunks =
+                get_client_references_chunks_for_hmr(*client_references_chunks);
+            let client_components_chunk_group = get_app_client_components_chunk_group(
+                client_components_chunks_ident,
+                this.app_project.client_runtime_entries(),
+                *module_graphs.full,
+                *client_chunking_context,
+                client_reference_chunks,
+            );
+            client_assets.extend(client_components_chunk_group.all_assets().await?);
+            // The shared chunk group's assets are already in `client_shared_chunks` (and
+            // thus in the HTML); only add the chunk list register chunk (which is the new
+            // asset produced by this evaluated chunk group beyond what the shared one
+            // already produced).
+            let client_components_chunk_group_ref = client_components_chunk_group.await?;
+            let client_components_assets = client_components_chunk_group_ref.assets.await?;
+            let existing: FxIndexSet<_> = client_shared_chunks.iter().copied().collect();
+            for &asset in client_components_assets.iter() {
+                if !existing.contains(&asset) {
+                    client_shared_chunks.push(asset);
+                }
+            }
         }
 
         let manifest_path_prefix = &app_entry.original_name;
@@ -1818,6 +1856,7 @@ impl AppEndpoint {
                     app_entry.rsc_entry.ident(),
                     ChunkGroup::Entry(vec![app_entry.rsc_entry]),
                     module_graph,
+                    OutputAssets::empty(),
                     chunk_group1.await?.availability_info,
                 );
 
